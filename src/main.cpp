@@ -44,9 +44,11 @@ uint32_t previousMillis;
 #define NbchangementEtat 10
 #define blinkTime 150
 #define blinkTimeSlow 500
+#define LED_ACTIVE_LEVEL LOW
+#define LED_IDLE_LEVEL HIGH
 uint32_t lastChange = 0;
 uint8_t changementEtat = 0;
-uint8_t lastEtat = HIGH;
+uint8_t lastEtat = LED_IDLE_LEVEL;
 uint8_t demandeBlinkLED = 0;
 
 // Bouton
@@ -75,11 +77,20 @@ uint16_t delayDeepSleep = 60000;
 #define ventPower_topic mqtt_topic "/ventPower"
 #define cyclePellet_topic mqtt_topic "/cyclePellet"
 #define pellet_topic mqtt_topic "/pellet"
-#define in_topic mqtt_topic "/intopic"
 #define distance_topic mqtt_topic "/distance"
 #define conso_topic mqtt_topic "/conso"
 #define puissance_topic mqtt_topic "/puissanceChauffe"
 #define sacvide_topic mqtt_topic "/sacvide"
+#define thermostat_topic mqtt_topic "/thermostat" // état du contact thermostat (consigne ON/OFF), publié aussitôt la commande reçue
+
+// Topics de commande - un topic dédié par contrôle Home Assistant (toggle, slider, bouton...)
+#define set_onoff_topic       mqtt_topic "/set/onoff"       // payload "ON" / "OFF"
+#define set_puissance_topic   mqtt_topic "/set/puissance"   // payload "1".."5"
+#define set_ventilation_topic mqtt_topic "/set/ventilation" // payload "1".."5"
+#define set_led_topic         mqtt_topic "/set/led"         // payload "0"=off "1"=on "2"=blink lent
+#define set_blinkfast_topic   mqtt_topic "/set/blink_rapide" // n'importe quel payload = déclenche
+#define set_reset_topic       mqtt_topic "/set/reset"        // n'importe quel payload = déclenche
+#define set_wildcard_topic    mqtt_topic "/set/#"
 
 // 0 - OFF, 1 - Starting, 2 - Pellet loading, 3 - Ignition, 4 - Work, 5 - Brazier cleaning, 6 - Final cleaning, 7 - Standby, 8 - Pellet missing alarm, 9 - Ignition failure alarm, 10 - Alarms (to be investigated)
 
@@ -124,7 +135,7 @@ void reconnect()
 {
   while (!client.connected())
   {
-    if (client.connect("espPoele"))
+    if (client.connect("espPoele", mqtt_user, mqtt_password))
     {
       delay(100);
       if (millis() > 15000)
@@ -308,153 +319,183 @@ void getStates() // Calls all the get…() functions
   getState(ReadROM, flamePowerAddr);
 }
 
-// Reception MQTT sous format 012345 // Jeedom envoi une suite de variable en fonction de la situation
-// [0] Toujours 1, [1] On/Off (1;0), [2] puissance flame (1;2;3;4;5); [3] Puissance ventil (1;2;3;4.5), [4] Reset (0;1); [5] Action LED (0;1;2)
-// Si un reset est demandé, il faut obligatoirement mettre la variable sur 0 après envoi par Jeedom
+void applyLedState(uint8_t mode);
+
+// Reception MQTT : un topic dédié par commande (compatible avec les entités MQTT natives de Home Assistant)
+// Chaque slider/toggle/bouton HA publie directement sur son propre topic "Poele/set/xxx"
+// -> plus besoin de reconstruire une chaîne combinée comme sous Jeedom.
 void callback(char *topic, byte *payload, unsigned int length)
 {
-  Serial.print("Message arrived [");
-  Serial.print(topic);
-  Serial.print("] ");
-  for (uint8_t i = 0; i < length; i++)
-  {
-    Serial.print((char)payload[i]);
-  }
-  Serial.println();
-  if ((char)payload[1] == '1') // Remplacer [X] par la position du caractère dans le payload et "1" par le message envoyé par jeedom
-  {
-    digitalWrite(THERMPIN, HIGH);
-    if ((char)payload[2] != '9')
-    {
-      byte puissanceCall;
-      if ((char)payload[2] == '1')
-      {
-        puissanceCall = 1;
-      }
-      else if ((char)payload[2] == '2')
-      {
-        puissanceCall = 2;
-      }
-      else if ((char)payload[2] == '3')
-      {
-        puissanceCall = 3;
-      }
-      else if ((char)payload[2] == '4')
-      {
-        puissanceCall = 4;
-      }
-      else if ((char)payload[2] == '5')
-      {
-        puissanceCall = 5;
-      }
-      else
-      {
-        puissanceCall = flamePower;
-      }
-      if (puissanceCall != flamePower)
-      {
-        write(WriteROM, flamePowerAddr, puissanceCall);
-        getState(ReadROM, flamePowerAddr);
-      }
-    }
+  char msg[16];
+  uint8_t len = length < sizeof(msg) - 1 ? length : sizeof(msg) - 1;
+  memcpy(msg, payload, len);
+  msg[len] = '\0';
 
-    if ((char)payload[3] != '9')
+  Serial.printf("MQTT [%s] = %s\n", topic, msg);
+
+  String t = String(topic);
+
+  if (t == set_onoff_topic) // Toggle on/off
+  {
+    if (strcmp(msg, "ON") == 0)
     {
-      byte ventPowerCall;
-      if ((char)payload[3] == '1')
-      {
-        ventPowerCall = 1;
-      }
-      else if ((char)payload[3] == '2')
-      {
-        ventPowerCall = 2;
-      }
-      else if ((char)payload[3] == '3')
-      {
-        ventPowerCall = 3;
-      }
-      else if ((char)payload[3] == '4')
-      {
-        ventPowerCall = 4;
-      }
-      else if ((char)payload[3] == '5')
-      {
-        ventPowerCall = 5;
-      }
-      else
-      {
-        ventPowerCall = ventPower;
-      }
-      if (ventPowerCall != ventPower)
-      {
-        write(WriteROM, ventPowerAddr, ventPowerCall); // Ecrire puissance flame}
-        getState(ReadROM, ventPowerAddr);
-      }
+      digitalWrite(THERMPIN, HIGH);
+      client.publish(thermostat_topic, "ON", true);
+    }
+    else if (strcmp(msg, "OFF") == 0)
+    {
+      digitalWrite(THERMPIN, LOW);
+      client.publish(thermostat_topic, "OFF", true);
     }
   }
-  else if ((char)payload[1] == '0')
+  else if (t == set_puissance_topic) // Slider puissance flamme (1-5)
   {
-    digitalWrite(THERMPIN, LOW);
+    uint8_t val = atoi(msg);
+    if (val >= 1 && val <= 5 && val != flamePower)
+    {
+      write(WriteROM, flamePowerAddr, val);
+      getState(ReadROM, flamePowerAddr);
+    }
   }
-
-  if ((char)payload[4] == '1')
+  else if (t == set_ventilation_topic) // Slider ventilation (1-5)
+  {
+    uint8_t val = atoi(msg);
+    if (val >= 1 && val <= 5 && val != ventPower)
+    {
+      write(WriteROM, ventPowerAddr, val);
+      getState(ReadROM, ventPowerAddr);
+    }
+  }
+  else if (t == set_led_topic) // Slider LED : 0=off, 1=on, 2=blink lent (continu)
+  {
+    uint8_t val = atoi(msg);
+    if (val == 0)
+    {
+      applyLedState(0);
+    }
+    else if (val == 1)
+    {
+      applyLedState(2);
+    }
+    else if (val == 2)
+    {
+      applyLedState(3);
+    }
+  }
+  else if (t == set_blinkfast_topic) // Bouton blink rapide (ponctuel, auto-retour)
+  {
+    applyLedState(1);
+  }
+  else if (t == set_reset_topic) // Bouton reset (impulsion, pas besoin de remettre à 0 depuis HA)
   {
     digitalWrite(RESETPIN, LOW);
+    delay(200);
+    digitalWrite(RESETPIN, HIGH);
   }
+}
 
-  if ((char)payload[5] == '1') // Clignotte
+void applyLedState(uint8_t mode)
+{
+  demandeBlinkLED = mode;
+  switch (mode)
   {
-    demandeBlinkLED = 1;
-  }
-  else if ((char)payload[5] == '3') // clignotte lentement
-  {
-    demandeBlinkLED = 3;
-  }
-  else if ((char)payload[5] == '2') // Allume
-  {
-    demandeBlinkLED = 2;
-  }
-  else if ((char)payload[5] == '0') // Eteint
-  {
-    demandeBlinkLED = 0;
+  case 0:
+    changementEtat = 0;
+    lastChange = millis();
+    lastEtat = LED_IDLE_LEVEL;
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    break;
+
+  case 1:
+    changementEtat = 0;
+    lastChange = millis();
+    lastEtat = LED_IDLE_LEVEL;
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    break;
+
+  case 2:
+    changementEtat = 0;
+    lastChange = millis();
+    lastEtat = LED_ACTIVE_LEVEL;
+    digitalWrite(LED_BUILTIN, LED_ACTIVE_LEVEL);
+    break;
+
+  case 3:
+    changementEtat = 0;
+    lastChange = millis();
+    lastEtat = LED_IDLE_LEVEL;
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    break;
+
+  default:
+    break;
   }
 }
 
 void blinkLedSlow()
 {
-  // Vérifiez si 500 ms se sont écoulés
   if (millis() - lastChange >= blinkTimeSlow)
   {
-    lastChange = millis();            // Mettez à jour le temps de dernière modification
-    lastEtat = !lastEtat;                // Changez l'état de la LED
-    digitalWrite(LED_BUILTIN, lastEtat); // Appliquez le nouvel état
+    lastChange = millis();
+    lastEtat = !lastEtat;
+    digitalWrite(LED_BUILTIN, lastEtat);
   }
 }
 
 void blinkLED()
 {
-
   if (changementEtat >= NbchangementEtat)
   {
+    changementEtat = 0;
     lastChange = millis();
     demandeBlinkLED = 0;
-    changementEtat = 0;
-    digitalWrite(LED_BUILTIN, HIGH); 
-    lastEtat = HIGH;                 
+    lastEtat = LED_IDLE_LEVEL;
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    return;
   }
-  else if (millis() - lastChange >= blinkTime)
+
+  if (millis() - lastChange >= blinkTime)
   {
     lastChange = millis();
     changementEtat++;
-    digitalWrite(LED_BUILTIN, !lastEtat);
     lastEtat = !lastEtat;
+    digitalWrite(LED_BUILTIN, lastEtat);
+  }
+}
+
+void updateLedStatus()
+{
+  switch (demandeBlinkLED)
+  {
+  case 0:
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    lastEtat = LED_IDLE_LEVEL;
+    break;
+
+  case 1:
+    blinkLED();
+    break;
+
+  case 2:
+    digitalWrite(LED_BUILTIN, LED_ACTIVE_LEVEL);
+    lastEtat = LED_ACTIVE_LEVEL;
+    break;
+
+  case 3:
+    blinkLedSlow();
+    break;
+
+  default:
+    digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
+    lastEtat = LED_IDLE_LEVEL;
+    break;
   }
 }
 
 void myClickFunction()
 {
   client.publish(sacvide_topic, "Sac vide");
-  demandeBlinkLED = 1;
+  applyLedState(1);
 }
 
 uint16_t checkDistance()
@@ -477,7 +518,7 @@ void setup()
   pinMode(ENABLE_RX, OUTPUT);
   digitalWrite(ENABLE_RX, LOW); // The led of the optocoupler is off
   pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, HIGH);
+  digitalWrite(LED_BUILTIN, LED_IDLE_LEVEL);
   pinMode(RESETPIN, OUTPUT);
   digitalWrite(RESETPIN, HIGH);
   pinMode(THERMPIN, OUTPUT);
@@ -506,7 +547,8 @@ void setup()
 
   setup_mqtt();
   client.setCallback(callback);
-  client.subscribe(in_topic);
+  client.publish(thermostat_topic, "OFF", true); // THERMPIN est à LOW au démarrage
+  client.subscribe(set_wildcard_topic);
 
   // Configuration OTA
     ArduinoOTA.setHostname("ESP8266_OTA");
@@ -541,6 +583,10 @@ void setup()
     });
 
     ArduinoOTA.begin();
+
+    // Force une première lecture/publication dès le 1er passage dans loop(),
+    // au lieu d'attendre delayRefresh (60 s) après le démarrage ou le reset.
+    previousMillis = millis() - delayRefresh;
 }
 
 void loop()
@@ -558,7 +604,7 @@ void loop()
   if (!client.connected())
   {
     reconnect();
-    client.subscribe(in_topic);
+    client.subscribe(set_wildcard_topic);
   }
   client.loop();
 
@@ -577,28 +623,6 @@ void loop()
   }
 
   button.tick();
-
-  if (demandeBlinkLED == 1)
-  {
-    blinkLED();
-  }
-
-  if (demandeBlinkLED == 3)
-  {
-    blinkLedSlow();
-  }
-
-  if (demandeBlinkLED == 0)
-  {
-    digitalWrite(LED_BUILTIN, HIGH);
-    lastEtat = HIGH;
-  }
-
-  if (demandeBlinkLED == 2)
-  {
-    digitalWrite(LED_BUILTIN, LOW);
-    lastEtat = LOW;
-  }
-
+  updateLedStatus();
   ArduinoOTA.handle(); // Gère les mises à jour OTA en arrière-plan
 }
